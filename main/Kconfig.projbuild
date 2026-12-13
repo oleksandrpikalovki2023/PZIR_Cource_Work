@@ -1,0 +1,24 @@
+menu "Current Sensor Configuration"
+
+    config APP_DEVICE_ID
+        string "Device ID"
+        help
+            Унікальний ідентифікатор пристрою.
+
+    config APP_WIFI_SSID
+        string "WiFi SSID"
+
+    config APP_WIFI_PASS
+        string "WiFi password"
+
+    config APP_MQTT_BROKER_URI
+        string "MQTT broker URI"
+        help
+            Наприклад: mqtt://192.168.0.10:1883
+
+    config APP_TELEMETRY_MS
+        int "Telemetry period (ms)"
+        range 1000 3600000
+        default 10000
+
+endmenu
