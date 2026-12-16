@@ -1,7 +1,7 @@
 """Ручна перевірка LED: надсилає одну команду платі.
 
-    python scripts\\test_command.py on
-    python scripts\\test_command.py off
+    python led_test.py on
+    python led_test.py off
 """
 import json
 import sys
