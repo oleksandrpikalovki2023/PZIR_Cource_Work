@@ -12,7 +12,7 @@ from datetime import datetime, timezone
 
 import paho.mqtt.client as mqtt
 
-ALLOWED_METRICS = {"current"}
+ALLOWED_METRICS = {"current_1", "current_2"}
 ALLOWED_UNITS = {"A"}
 ALLOWED_SOURCES = {"simulated", "modeled_adc", "sensor"}
 REQUIRED_FIELDS = (

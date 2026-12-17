@@ -1,7 +1,10 @@
 """Тести обробника (scripts/processor.py): перевірка подій, дедуплікація,
 інтеграл, правило з гістерезисом, життєвий цикл команди, відновлення."""
+import copy
 import json
+import logging
 import math
+import logging
 from datetime import timedelta
 
 import pytest
@@ -11,10 +14,16 @@ from conftest import ACK_TOPIC, DEVICE, T0, TOPIC, feed, make_ack, make_event, r
 
 
 # ------------------------------------------------------------ перевірка події
-def reject_reason(event_or_raw, cfg, clock, topic=TOPIC):
+log = logging.getLogger("tests")
+
+
+def reject_reason(event_or_raw, cfg, clock, topic=TOPIC, what=None):
+    """Повертає причину відмови. Якщо вказано what, друкує в журнал: що подали -> чому відхилено."""
     data = event_or_raw if isinstance(event_or_raw, bytes) else raw(event_or_raw)
     event, error = processor.validate_event(topic, data, cfg, clock.now)
     assert event is None
+    if what:
+        log.info("ВІДХИЛЕНО | подано: %s | причина: %s", what, error)
     return error
 
 
@@ -43,14 +52,17 @@ def test_valid_event_is_accepted(cfg, clock):
 ])
 def test_invalid_field_is_rejected(mutate, fragment, cfg, clock):
     event = make_event(at=clock.now)
+    before = copy.deepcopy(event)
     mutate(event)
-    assert fragment in reject_reason(event, cfg, clock)
+    changed = {k: event.get(k, "<видалено>") for k in set(before) | set(event)
+               if before.get(k, "<немає>") != event.get(k, "<видалено>")}
+    assert fragment in reject_reason(event, cfg, clock, what=f"змінено {changed}")
 
 
 @pytest.mark.parametrize("value", ["NaN", "Infinity", "-Infinity"])
 def test_non_finite_value_is_rejected(value, cfg, clock):
     text = raw(make_event(at=clock.now)).decode().replace('"value": 0.05', f'"value": {value}')
-    assert "скінченним" in reject_reason(text.encode(), cfg, clock)
+    assert "скінченним" in reject_reason(text.encode(), cfg, clock, what=f"value = {value}")
 
 
 @pytest.mark.parametrize("payload, fragment", [
@@ -60,11 +72,13 @@ def test_non_finite_value_is_rejected(value, cfg, clock):
     (b"x" * 513, "великий"),
 ])
 def test_malformed_payload_is_rejected(payload, fragment, cfg, clock):
-    assert fragment in reject_reason(payload, cfg, clock)
+    shown = repr(payload) if len(payload) < 20 else f"{payload[:12]!r}... ({len(payload)} байт)"
+    assert fragment in reject_reason(payload, cfg, clock, what=shown)
 
 
 def test_wrong_topic_is_rejected(cfg, clock):
-    assert "тема" in reject_reason(make_event(at=clock.now), cfg, clock, topic="pzir/course/x/other")
+    assert "тема" in reject_reason(make_event(at=clock.now), cfg, clock, topic="pzir/course/x/other",
+                                   what="тема pzir/course/x/other замість pzir/course/current-17/telemetry")
 
 
 def test_event_age_boundaries(cfg, clock):
@@ -74,8 +88,8 @@ def test_event_age_boundaries(cfg, clock):
     too_future = make_event(at=clock.now + timedelta(seconds=cfg.max_future_s + 1))
     assert processor.validate_event(TOPIC, raw(ok_old), cfg, clock.now)[1] is None
     assert processor.validate_event(TOPIC, raw(ok_future), cfg, clock.now)[1] is None
-    assert "прострочена" in reject_reason(too_old, cfg, clock)
-    assert "майбутньому" in reject_reason(too_future, cfg, clock)
+    assert "прострочена" in reject_reason(too_old, cfg, clock, what=f"подія старша на {cfg.max_age_s + 1} с (межа {cfg.max_age_s} с)")
+    assert "майбутньому" in reject_reason(too_future, cfg, clock, what=f"подія з майбутнього на {cfg.max_future_s + 1} с (межа {cfg.max_future_s} с)")
 
 
 def test_rejected_event_has_no_side_effects(proc, store, published, clock):
@@ -331,3 +345,23 @@ def test_state_and_history_survive_restart(tmp_path, clock, cfg):            # �
     assert second_published == []                                  # повторного warning_on немає
     window = second.store.window_points(DEVICE, "current_1", clock.now - timedelta(seconds=60), clock.now)
     assert math.isclose(processor.integrate_ah(window, 60), 60 / 3600, rel_tol=0.02)
+
+def test_foreign_device_id_is_rejected(proc, published, clock):
+    """Подія з чужим device_id (у темі current-17, у payload other-dev) відхиляється."""
+    assert proc.handle_telemetry(TOPIC, raw(make_event(0.05, at=clock.now))) == "stored"
+
+    proc_log = logging.getLogger("processor")
+    old_level = proc_log.level
+    try:
+        for i in range(60):               # 60 чужих подій по 1,0 А: якби їх прийняли, аварія б увімкнулась
+            if i == 1:
+                proc_log.setLevel(logging.ERROR)   # повний рядок відмови лише для першої події
+            clock.advance(1)
+            event = make_event(1.0, at=clock.now)
+            event["device_id"] = "other-dev"
+            result = proc.handle_telemetry(TOPIC, raw(event))
+            assert result == "rejected: device_id у темі не збігається з payload"
+    finally:
+        proc_log.setLevel(old_level)
+
+    assert published == []                # аварії немає, команд у брокер не надсилалось
